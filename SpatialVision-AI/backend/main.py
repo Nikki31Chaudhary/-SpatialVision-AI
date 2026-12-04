@@ -2,7 +2,7 @@
 Run: uvicorn main:app --reload --port 8000
 """
 from contextlib import closing
-import threading
+import gc
 import base64, hashlib, json, os, secrets, sqlite3
 import cv2, numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -189,13 +189,32 @@ _depth = None
 
 
 def depth_map(img):
-    """Metric monocular depth (metres) with Depth Anything V2 (indoor). Needs: torch, transformers, pillow."""
-    global _depth
+    """Metric monocular depth (metres) with Depth Anything V2 (indoor) optimized for 512 MB RAM."""
+    global _depth, _seg
+    import torch
     from PIL import Image
-    from transformers import pipeline
-    _depth = _depth or pipeline("depth-estimation", model=os.getenv("DEPTH_MODEL", "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"))
-    out = _depth(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))["predicted_depth"]
-    d = out.squeeze().cpu().numpy() if hasattr(out, "cpu") else np.array(out).squeeze()
+    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+    if _seg is not None:
+        _seg = None
+        gc.collect()
+
+    if _depth is None:
+        model_id = os.getenv("DEPTH_MODEL", "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf")
+        proc = AutoImageProcessor.from_pretrained(model_id)
+        mod = AutoModelForDepthEstimation.from_pretrained(model_id, low_cpu_mem_usage=True).eval()
+        _depth = (proc, mod)
+        gc.collect()
+
+    proc, mod = _depth
+    s = min(1.0, 512 / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=s, fy=s) if s < 1 else img
+    inputs = proc(images=Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)), return_tensors="pt")
+    with torch.no_grad():
+        out = mod(**inputs).predicted_depth
+    d = out.squeeze().cpu().numpy()
+    del inputs, out
+    gc.collect()
     return cv2.resize(d.astype(np.float32), (img.shape[1], img.shape[0]))
 
 
@@ -284,19 +303,33 @@ _seg = None
 
 
 def segment_scene(img):
-    """SegFormer (ADE20K) semantic map: finds floor, door, wall ... Needs torch + transformers."""
-    global _seg
+    """SegFormer-B0 semantic map: finds floor, door, wall ... Frees depth model first to stay under 512 MB RAM."""
+    global _seg, _depth
     import torch
     from PIL import Image
     from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+
+    if _depth is not None:
+        _depth = None
+        gc.collect()
+
     if _seg is None:
-        name = os.getenv("SEG_MODEL", "nvidia/segformer-b2-finetuned-ade-512-512")
-        _seg = (SegformerImageProcessor.from_pretrained(name), SegformerForSemanticSegmentation.from_pretrained(name).eval())
+        name = os.getenv("SEG_MODEL", "nvidia/segformer-b0-finetuned-ade-512-512")
+        proc = SegformerImageProcessor.from_pretrained(name)
+        mod = SegformerForSemanticSegmentation.from_pretrained(name, low_cpu_mem_usage=True).eval()
+        _seg = (proc, mod)
+        gc.collect()
+
     proc, model = _seg
+    s = min(1.0, 512 / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=s, fy=s) if s < 1 else img
     with torch.no_grad():
-        logits = model(**proc(images=Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)), return_tensors="pt")).logits
+        logits = model(**proc(images=Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)), return_tensors="pt")).logits
         logits = torch.nn.functional.interpolate(logits, size=img.shape[:2], mode="bilinear", align_corners=False)
-    return logits.argmax(1)[0].numpy(), {int(k): v for k, v in model.config.id2label.items()}
+    res = logits.argmax(1)[0].numpy(), {int(k): v for k, v in model.config.id2label.items()}
+    del logits
+    gc.collect()
+    return res
 
 
 def _cloud(depth, mask, f):
@@ -512,20 +545,10 @@ def list_projects(user: int = Depends(current_user)):
     return [{"id": r["id"], "name": r["name"], "created": r["created"], "rows": json.loads(r["data"])} for r in rows]
 
 
-# ================= warm-up + built-in self test =================
-def _warm():
-    try:
-        depth_map(np.zeros((64, 64, 3), np.uint8))
-        print("AI depth model ready.")
-        segment_scene(np.zeros((64, 64, 3), np.uint8))
-        print("Scene model ready (auto scale).")
-    except Exception as e:
-        print("AI depth model not ready:", e)
-
-
+# ================= startup + built-in self test =================
 @app.on_event("startup")
 def startup():
-    threading.Thread(target=_warm, daemon=True).start()
+    print("SpatialVision AI server ready (lazy-loading enabled).")
 
 
 _bench = None
